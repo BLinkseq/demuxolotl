@@ -26,6 +26,7 @@ import (
 	"sync"
 
 	"github.com/shenwei356/bio/seq"
+	"github.com/shenwei356/xopen"
 )
 
 const (
@@ -180,6 +181,14 @@ func (w *worker) process(p *readPair, o1, o2, me12 *bytes.Buffer, keepMe bool) {
 	}
 }
 
+const bgzfLevel = 4
+
+// openFastqOut opens a BGZF writer (gzip-compatible) at path with the given compression threads.
+func openFastqOut(path string, threads int) (*xopen.Writer, error) {
+	level := bgzfLevel
+	return xopen.WopenWithOptions(path, xopen.WriterOptions{Format: xopen.FormatBGZF, Level: &level, Threads: threads})
+}
+
 // ── main ──────────────────────────────────────────────────────────────────────
 
 type result struct{ r1, r2, me12 *bytes.Buffer }
@@ -208,26 +217,25 @@ func Demux(r1, r2, prefix, meSeq, schema string, maxMM int, qxrx, keepdiscard bo
 	defer rdr2.Close()
 
 	//---- R1 fastq writer -----------------
-	out1, err := newGzOut(prefix+".R1.fq.gz", max(threads/2, 1))
+	out1, err := openFastqOut(prefix+".R1.fq.gz", max(threads/2, 1))
 	if err != nil {
 		return fmt.Errorf("Error opening R1 output: %v", err)
 	}
 
 	//---- R2 fastq writer -----------------
-	out2, err := newGzOut(prefix+".R2.fq.gz", max(threads/2, 1))
+	out2, err := openFastqOut(prefix+".R2.fq.gz", max(threads/2, 1))
 	if err != nil {
 		return fmt.Errorf("Error opening R2 output: %v", err)
 	}
 
 	//---- ME discards file -----------------
-	var meOut *gzOut
+	var meOut *xopen.Writer
 
 	if keepdiscard {
-		meOut, err = newGzOut(prefix+".noME.fq.gz", max(threads/2, 1))
+		meOut, err = openFastqOut(prefix+".noME.fq.gz", max(threads/2, 1))
 		if err != nil {
 			return fmt.Errorf("Error opening ME discards output: %v", err)
 		}
-		defer meOut.close()
 	}
 
 	// batches are decoded in parallel and written in input order
@@ -265,10 +273,10 @@ func Demux(r1, r2, prefix, meSeq, schema string, maxMM int, qxrx, keepdiscard bo
 		for res := range ordered {
 			r := <-res
 			if writeErr == nil {
-				_, e1 := out1.buf.Write(r.r1.Bytes())
-				_, e2 := out2.buf.Write(r.r2.Bytes())
+				_, e1 := out1.Write(r.r1.Bytes())
+				_, e2 := out2.Write(r.r2.Bytes())
 				if keepdiscard {
-					_, e3 := meOut.buf.Write(r.me12.Bytes())
+					_, e3 := meOut.Write(r.me12.Bytes())
 					writeErr = errors.Join(e1, e2, e3)
 					continue
 				}
@@ -318,7 +326,11 @@ func Demux(r1, r2, prefix, meSeq, schema string, maxMM int, qxrx, keepdiscard bo
 	close(ordered)
 	wwg.Wait()
 
-	if err := errors.Join(writeErr, out1.close(), out2.close()); err != nil {
+	closeErr := errors.Join(out1.Close(), out2.Close())
+	if keepdiscard {
+		closeErr = errors.Join(closeErr, meOut.Close())
+	}
+	if err := errors.Join(writeErr, closeErr); err != nil {
 		return fmt.Errorf("Error writing output: %v", err)
 	}
 
